@@ -1,0 +1,386 @@
+//+------------------------------------------------------------------+
+//|         Liquidity Grab EA v1.0                                   |
+//|         Strategy: Session candle sweep + rejection entry         |
+//|         Timeframe : M15                                          |
+//|         Symbol    : XAUUSD                                       |
+//|         Sessions  : 9AM / 3PM / 9PM PHT (UTC+8)                 |
+//|         Broker    : GMT+0 offset applied via input               |
+//+------------------------------------------------------------------+
+#property strict
+#property description "Liquidity Grab EA — Session sweep + rejection on M15 XAUUSD"
+#include <Trade\Trade.mqh>
+
+//+------------------------------------------------------------------+
+//| INPUTS                                                           |
+//+------------------------------------------------------------------+
+input group "=== BROKER SETTINGS ==="
+input int    Magic            = 20260615;  // Magic number
+input int    BrokerGMTOffset  = 0;         // Your broker GMT offset (check MT5 clock vs GMT)
+input bool   EnableLogs       = true;      // Print logs to journal
+
+input group "=== TRADE SETTINGS ==="
+input double LotSize          = 0.01;      // Fixed lot size
+input double SL_BufferPoints  = 30;        // Extra buffer on SL beyond wick (in points)
+input int    MaxSpreadPoints  = 35;        // Max allowed spread before skipping entry
+input bool   TradeSession1    = true;      // Trade 9:00 AM PHT session
+input bool   TradeSession2    = true;      // Trade 3:00 PM PHT session
+input bool   TradeSession3    = true;      // Trade 9:00 PM PHT session
+
+//+------------------------------------------------------------------+
+//| CONSTANTS — Session times in PHT (UTC+8)                        |
+//| Broker time = PHT - 8 + BrokerGMTOffset                        |
+//+------------------------------------------------------------------+
+// PHT hours of the 3 sessions
+const int SESSION_HOURS_PHT[3] = {9, 15, 21};  // 9AM, 3PM, 9PM
+
+//+------------------------------------------------------------------+
+//| SESSION STATE STRUCT                                             |
+//+------------------------------------------------------------------+
+struct SessionState
+{
+   // Reference candle levels (the 9AM/3PM/9PM M15 candle)
+   double   refHigh;         // High of reference candle
+   double   refLow;          // Low of reference candle
+   bool     refCandleSet;    // Has the reference candle been marked?
+
+   // Sweep detection
+   bool     highSwept;       // Reference HIGH has been swept (wick above + closed below)
+   bool     lowSwept;        // Reference LOW has been swept (wick below + closed above)
+   bool     traded;          // A trade has been placed this session
+
+   // For log/display
+   string   label;           // "9AM", "3PM", "9PM"
+};
+
+//+------------------------------------------------------------------+
+//| GLOBALS                                                          |
+//+------------------------------------------------------------------+
+CTrade trade;
+SessionState sessions[3];    // Index 0=9AM, 1=3PM, 2=9PM
+
+datetime g_lastBarTime   = 0;  // Last processed M15 bar
+datetime g_currentDay    = 0;  // Current trading day
+
+//+------------------------------------------------------------------+
+//| INIT                                                             |
+//+------------------------------------------------------------------+
+int OnInit()
+{
+   // Validate timeframe
+   if(Period() != PERIOD_M15)
+   {
+      Alert("ERROR: Please attach this EA to an M15 chart!");
+      return INIT_FAILED;
+   }
+
+   trade.SetExpertMagicNumber(Magic);
+   trade.SetDeviationInPoints(15);
+   trade.SetTypeFilling(ORDER_FILLING_IOC);
+
+   // Initialize all 3 session states
+   string labels[3] = {"9AM", "3PM", "9PM"};
+   for(int i = 0; i < 3; i++)
+   {
+      sessions[i].refHigh      = 0;
+      sessions[i].refLow       = 0;
+      sessions[i].refCandleSet = false;
+      sessions[i].highSwept    = false;
+      sessions[i].lowSwept     = false;
+      sessions[i].traded       = false;
+      sessions[i].label        = labels[i];
+   }
+
+   g_currentDay  = iTime(_Symbol, PERIOD_D1, 0);
+   g_lastBarTime = 0;
+
+   Log("=== Liquidity Grab EA v1.0 STARTED ===");
+   Log("Sessions: 9AM / 3PM / 9PM PHT | Broker offset GMT+" + IntegerToString(BrokerGMTOffset));
+   Log("Lot: " + DoubleToString(LotSize,2) + " | SL buffer: " + DoubleToString(SL_BufferPoints,0) + " pts");
+
+   return INIT_SUCCEEDED;
+}
+
+//+------------------------------------------------------------------+
+//| DEINIT                                                           |
+//+------------------------------------------------------------------+
+void OnDeinit(const int reason)
+{
+   Comment("");
+   Log("EA stopped. Reason: " + IntegerToString(reason));
+}
+
+//+------------------------------------------------------------------+
+//| MAIN TICK                                                        |
+//+------------------------------------------------------------------+
+void OnTick()
+{
+   // Only run logic on a NEW M15 bar close
+   // We check the CLOSED candle [1], not the forming candle [0]
+   datetime currentBar = iTime(_Symbol, PERIOD_M15, 0);
+   if(currentBar == g_lastBarTime) 
+   {
+      UpdateComment();
+      return;
+   }
+   g_lastBarTime = currentBar;
+
+   // Reset session states on new day
+   CheckDayReset();
+
+   // Process each session
+   for(int i = 0; i < 3; i++)
+   {
+      // Skip disabled sessions
+      if(i == 0 && !TradeSession1) continue;
+      if(i == 1 && !TradeSession2) continue;
+      if(i == 2 && !TradeSession3) continue;
+
+      ProcessSession(i);
+   }
+
+   UpdateComment();
+}
+
+//+------------------------------------------------------------------+
+//| PROCESS ONE SESSION                                              |
+//+------------------------------------------------------------------+
+void ProcessSession(int idx)
+{
+   SessionState& s = sessions[idx];
+
+   // Already traded this session? Nothing to do.
+   if(s.traded) return;
+
+   // Get broker hour of this session
+   // PHT = UTC+8, broker = UTC+BrokerGMTOffset
+   // broker_hour = PHT_hour - 8 + BrokerGMTOffset
+   int phtHour     = SESSION_HOURS_PHT[idx];
+   int brokerHour  = ((phtHour - 8 + BrokerGMTOffset) % 24 + 24) % 24;
+
+   // Get the time of the JUST-CLOSED M15 bar (bar index 1)
+   datetime closedBarTime = iTime(_Symbol, PERIOD_M15, 1);
+   MqlDateTime bt;
+   TimeToStruct(closedBarTime, bt);
+
+   // ---------------------------------------------------------------
+   // STEP 1: Mark the reference candle
+   // The reference candle is the M15 bar that OPENS at the session hour
+   // and at minute 00.
+   // ---------------------------------------------------------------
+   if(!s.refCandleSet)
+   {
+      if(bt.hour == brokerHour && bt.min == 0)
+      {
+         s.refHigh      = iHigh(_Symbol, PERIOD_M15, 1);
+         s.refLow       = iLow(_Symbol,  PERIOD_M15, 1);
+         s.refCandleSet = true;
+         s.highSwept    = false;
+         s.lowSwept     = false;
+         s.traded       = false;
+
+         Log("[" + s.label + "] Reference candle set | H: " + DoubleToString(s.refHigh,2) +
+             " L: " + DoubleToString(s.refLow,2));
+      }
+      return;  // Reference not set yet, nothing else to do
+   }
+
+   // ---------------------------------------------------------------
+   // STEP 2: On every subsequent closed M15 candle, check for sweep
+   // A valid sweep = wick went OUTSIDE the level, candle CLOSED BACK INSIDE
+   // ---------------------------------------------------------------
+   if(s.highSwept || s.lowSwept) return;  // Already detected a sweep, waiting for trade (shouldn't reach here but safety check)
+
+   double candleHigh  = iHigh(_Symbol,  PERIOD_M15, 1);
+   double candleLow   = iLow(_Symbol,   PERIOD_M15, 1);
+   double candleClose = iClose(_Symbol, PERIOD_M15, 1);
+   double candleOpen  = iOpen(_Symbol,  PERIOD_M15, 1);
+
+   // Check SELL setup:
+   // Wick went ABOVE refHigh, but candle CLOSED BACK BELOW refHigh
+   // = liquidity grab above, rejection back inside = SELL
+   bool sellSweep = (candleHigh > s.refHigh) && (candleClose < s.refHigh);
+
+   // Check BUY setup:
+   // Wick went BELOW refLow, but candle CLOSED BACK ABOVE refLow
+   // = liquidity grab below, rejection back inside = BUY
+   bool buySweep  = (candleLow  < s.refLow)  && (candleClose > s.refLow);
+
+   // If both triggered on same candle (very rare), skip — ambiguous signal
+   if(sellSweep && buySweep)
+   {
+      Log("[" + s.label + "] Both sweep conditions on same candle — ambiguous, skipping.");
+      return;
+   }
+
+   if(sellSweep)
+   {
+      Log("[" + s.label + "] SELL SWEEP detected | Wick H: " + DoubleToString(candleHigh,2) +
+          " closed back at: " + DoubleToString(candleClose,2) +
+          " | refHigh was: " + DoubleToString(s.refHigh,2));
+      ExecuteTrade(idx, false, candleHigh, candleLow);  // SELL
+   }
+   else if(buySweep)
+   {
+      Log("[" + s.label + "] BUY SWEEP detected | Wick L: " + DoubleToString(candleLow,2) +
+          " closed back at: " + DoubleToString(candleClose,2) +
+          " | refLow was: " + DoubleToString(s.refLow,2));
+      ExecuteTrade(idx, true, candleHigh, candleLow);   // BUY
+   }
+}
+
+//+------------------------------------------------------------------+
+//| EXECUTE TRADE                                                    |
+//+------------------------------------------------------------------+
+void ExecuteTrade(int idx, bool isBuy, double sweepCandleHigh, double sweepCandleLow)
+{
+   SessionState& s = sessions[idx];
+
+   // Spread check
+   double bid    = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double ask    = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   double spread = (ask - bid) / _Point;
+
+   if(spread > MaxSpreadPoints)
+   {
+      Log("[" + s.label + "] Spread too high (" + DoubleToString(spread,1) + " pts) — skipping trade.");
+      return;
+   }
+
+   double buffer = SL_BufferPoints * _Point;
+   double sl, tp, entry;
+
+   if(isBuy)
+   {
+      entry = ask;
+      sl    = sweepCandleLow  - buffer;   // Below the wick low that grabbed liquidity
+      tp    = s.refHigh;                   // TP at the reference candle HIGH (opposite level)
+      
+      // Validate: TP must be above entry
+      if(tp <= entry)
+      {
+         Log("[" + s.label + "] BUY skipped — TP (" + DoubleToString(tp,2) + 
+             ") is not above entry (" + DoubleToString(entry,2) + ")");
+         return;
+      }
+   }
+   else
+   {
+      entry = bid;
+      sl    = sweepCandleHigh + buffer;   // Above the wick high that grabbed liquidity
+      tp    = s.refLow;                    // TP at the reference candle LOW (opposite level)
+
+      // Validate: TP must be below entry
+      if(tp >= entry)
+      {
+         Log("[" + s.label + "] SELL skipped — TP (" + DoubleToString(tp,2) + 
+             ") is not below entry (" + DoubleToString(entry,2) + ")");
+         return;
+      }
+   }
+
+   // Validate SL distance (must be at least 10 points)
+   double slDist = MathAbs(entry - sl) / _Point;
+   if(slDist < 10)
+   {
+      Log("[" + s.label + "] SL too close (" + DoubleToString(slDist,1) + " pts) — skipping.");
+      return;
+   }
+
+   // Fire the trade
+   bool result = false;
+   if(isBuy)
+      result = trade.Buy(LotSize, _Symbol, entry, sl, tp,
+                         "LG-Buy-" + s.label);
+   else
+      result = trade.Sell(LotSize, _Symbol, entry, sl, tp,
+                          "LG-Sell-" + s.label);
+
+   if(result)
+   {
+      s.traded = true;
+      double rr = MathAbs(tp - entry) / MathAbs(entry - sl);
+      Log("[" + s.label + "] " + (isBuy ? "BUY" : "SELL") + " EXECUTED" +
+          " | Entry: " + DoubleToString(entry,2) +
+          " | SL: "    + DoubleToString(sl,2) +
+          " | TP: "    + DoubleToString(tp,2) +
+          " | R:R 1:" + DoubleToString(rr,2) +
+          " | Lot: "   + DoubleToString(LotSize,2));
+   }
+   else
+   {
+      Log("[" + s.label + "] Trade FAILED — Error: " + IntegerToString(GetLastError()) +
+          " | " + trade.ResultComment());
+   }
+}
+
+//+------------------------------------------------------------------+
+//| RESET SESSION STATES ON NEW DAY                                 |
+//+------------------------------------------------------------------+
+void CheckDayReset()
+{
+   datetime today = iTime(_Symbol, PERIOD_D1, 0);
+   if(today == g_currentDay) return;
+
+   g_currentDay = today;
+
+   for(int i = 0; i < 3; i++)
+   {
+      sessions[i].refHigh      = 0;
+      sessions[i].refLow       = 0;
+      sessions[i].refCandleSet = false;
+      sessions[i].highSwept    = false;
+      sessions[i].lowSwept     = false;
+      sessions[i].traded       = false;
+   }
+
+   Log("=== NEW DAY — all session states reset ===");
+}
+
+//+------------------------------------------------------------------+
+//| CHART COMMENT                                                    |
+//+------------------------------------------------------------------+
+void UpdateComment()
+{
+   MqlDateTime now;
+   TimeToStruct(TimeCurrent(), now);
+
+   // Convert broker time to PHT for display
+   int phtHour = ((now.hour - BrokerGMTOffset + 8) % 24 + 24) % 24;
+
+   string msg = "=== Liquidity Grab EA v1.0 ===\n";
+   msg += "Broker: " + IntegerToString(now.hour) + ":" + 
+          (now.min < 10 ? "0" : "") + IntegerToString(now.min) +
+          "  |  PHT: " + IntegerToString(phtHour) + ":" +
+          (now.min < 10 ? "0" : "") + IntegerToString(now.min) + "\n\n";
+
+   string sNames[3] = {"9AM", "3PM", "9PM"};
+   for(int i = 0; i < 3; i++)
+   {
+      SessionState& s = sessions[i];
+      msg += "[" + sNames[i] + "] ";
+
+      if(!s.refCandleSet)
+         msg += "Waiting for session candle...\n";
+      else if(s.traded)
+         msg += "✔ Trade placed | H:" + DoubleToString(s.refHigh,2) +
+                " L:" + DoubleToString(s.refLow,2) + "\n";
+      else
+         msg += "Watching for sweep | H:" + DoubleToString(s.refHigh,2) +
+                " L:" + DoubleToString(s.refLow,2) + "\n";
+   }
+
+   msg += "\nLot: " + DoubleToString(LotSize,2) +
+          " | SL buffer: " + DoubleToString(SL_BufferPoints,0) + " pts";
+
+   Comment(msg);
+}
+
+//+------------------------------------------------------------------+
+//| LOG HELPER                                                       |
+//+------------------------------------------------------------------+
+void Log(string msg)
+{
+   if(EnableLogs)
+      Print(TimeToString(TimeCurrent(), TIME_DATE|TIME_MINUTES), " [LG-EA] ", msg);
+}
+//+------------------------------------------------------------------+
