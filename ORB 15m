@@ -146,16 +146,14 @@ void OnTick()
 //+------------------------------------------------------------------+
 void ProcessSession(int idx)
 {
-   SessionState& s = sessions[idx];
-
    // Already traded this session? Nothing to do.
-   if(s.traded) return;
+   if(sessions[idx].traded) return;
 
    // Get broker hour of this session
    // PHT = UTC+8, broker = UTC+BrokerGMTOffset
    // broker_hour = PHT_hour - 8 + BrokerGMTOffset
-   int phtHour     = SESSION_HOURS_PHT[idx];
-   int brokerHour  = ((phtHour - 8 + BrokerGMTOffset) % 24 + 24) % 24;
+   int phtHour    = SESSION_HOURS_PHT[idx];
+   int brokerHour = ((phtHour - 8 + BrokerGMTOffset) % 24 + 24) % 24;
 
    // Get the time of the JUST-CLOSED M15 bar (bar index 1)
    datetime closedBarTime = iTime(_Symbol, PERIOD_M15, 1);
@@ -167,19 +165,20 @@ void ProcessSession(int idx)
    // The reference candle is the M15 bar that OPENS at the session hour
    // and at minute 00.
    // ---------------------------------------------------------------
-   if(!s.refCandleSet)
+   if(!sessions[idx].refCandleSet)
    {
       if(bt.hour == brokerHour && bt.min == 0)
       {
-         s.refHigh      = iHigh(_Symbol, PERIOD_M15, 1);
-         s.refLow       = iLow(_Symbol,  PERIOD_M15, 1);
-         s.refCandleSet = true;
-         s.highSwept    = false;
-         s.lowSwept     = false;
-         s.traded       = false;
+         sessions[idx].refHigh      = iHigh(_Symbol, PERIOD_M15, 1);
+         sessions[idx].refLow       = iLow(_Symbol,  PERIOD_M15, 1);
+         sessions[idx].refCandleSet = true;
+         sessions[idx].highSwept    = false;
+         sessions[idx].lowSwept     = false;
+         sessions[idx].traded       = false;
 
-         Log("[" + s.label + "] Reference candle set | H: " + DoubleToString(s.refHigh,2) +
-             " L: " + DoubleToString(s.refLow,2));
+         Log("[" + sessions[idx].label + "] Reference candle set | H: " +
+             DoubleToString(sessions[idx].refHigh,2) +
+             " L: " + DoubleToString(sessions[idx].refLow,2));
       }
       return;  // Reference not set yet, nothing else to do
    }
@@ -188,42 +187,43 @@ void ProcessSession(int idx)
    // STEP 2: On every subsequent closed M15 candle, check for sweep
    // A valid sweep = wick went OUTSIDE the level, candle CLOSED BACK INSIDE
    // ---------------------------------------------------------------
-   if(s.highSwept || s.lowSwept) return;  // Already detected a sweep, waiting for trade (shouldn't reach here but safety check)
+   if(sessions[idx].highSwept || sessions[idx].lowSwept) return;
 
    double candleHigh  = iHigh(_Symbol,  PERIOD_M15, 1);
    double candleLow   = iLow(_Symbol,   PERIOD_M15, 1);
    double candleClose = iClose(_Symbol, PERIOD_M15, 1);
-   double candleOpen  = iOpen(_Symbol,  PERIOD_M15, 1);
 
    // Check SELL setup:
    // Wick went ABOVE refHigh, but candle CLOSED BACK BELOW refHigh
    // = liquidity grab above, rejection back inside = SELL
-   bool sellSweep = (candleHigh > s.refHigh) && (candleClose < s.refHigh);
+   bool sellSweep = (candleHigh > sessions[idx].refHigh) && (candleClose < sessions[idx].refHigh);
 
    // Check BUY setup:
    // Wick went BELOW refLow, but candle CLOSED BACK ABOVE refLow
    // = liquidity grab below, rejection back inside = BUY
-   bool buySweep  = (candleLow  < s.refLow)  && (candleClose > s.refLow);
+   bool buySweep  = (candleLow  < sessions[idx].refLow)  && (candleClose > sessions[idx].refLow);
 
    // If both triggered on same candle (very rare), skip — ambiguous signal
    if(sellSweep && buySweep)
    {
-      Log("[" + s.label + "] Both sweep conditions on same candle — ambiguous, skipping.");
+      Log("[" + sessions[idx].label + "] Both sweep conditions on same candle — ambiguous, skipping.");
       return;
    }
 
    if(sellSweep)
    {
-      Log("[" + s.label + "] SELL SWEEP detected | Wick H: " + DoubleToString(candleHigh,2) +
+      Log("[" + sessions[idx].label + "] SELL SWEEP detected | Wick H: " +
+          DoubleToString(candleHigh,2) +
           " closed back at: " + DoubleToString(candleClose,2) +
-          " | refHigh was: " + DoubleToString(s.refHigh,2));
+          " | refHigh was: " + DoubleToString(sessions[idx].refHigh,2));
       ExecuteTrade(idx, false, candleHigh, candleLow);  // SELL
    }
    else if(buySweep)
    {
-      Log("[" + s.label + "] BUY SWEEP detected | Wick L: " + DoubleToString(candleLow,2) +
+      Log("[" + sessions[idx].label + "] BUY SWEEP detected | Wick L: " +
+          DoubleToString(candleLow,2) +
           " closed back at: " + DoubleToString(candleClose,2) +
-          " | refLow was: " + DoubleToString(s.refLow,2));
+          " | refLow was: " + DoubleToString(sessions[idx].refLow,2));
       ExecuteTrade(idx, true, candleHigh, candleLow);   // BUY
    }
 }
@@ -233,8 +233,6 @@ void ProcessSession(int idx)
 //+------------------------------------------------------------------+
 void ExecuteTrade(int idx, bool isBuy, double sweepCandleHigh, double sweepCandleLow)
 {
-   SessionState& s = sessions[idx];
-
    // Spread check
    double bid    = SymbolInfoDouble(_Symbol, SYMBOL_BID);
    double ask    = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
@@ -242,7 +240,8 @@ void ExecuteTrade(int idx, bool isBuy, double sweepCandleHigh, double sweepCandl
 
    if(spread > MaxSpreadPoints)
    {
-      Log("[" + s.label + "] Spread too high (" + DoubleToString(spread,1) + " pts) — skipping trade.");
+      Log("[" + sessions[idx].label + "] Spread too high (" +
+          DoubleToString(spread,1) + " pts) — skipping trade.");
       return;
    }
 
@@ -252,28 +251,30 @@ void ExecuteTrade(int idx, bool isBuy, double sweepCandleHigh, double sweepCandl
    if(isBuy)
    {
       entry = ask;
-      sl    = sweepCandleLow  - buffer;   // Below the wick low that grabbed liquidity
-      tp    = s.refHigh;                   // TP at the reference candle HIGH (opposite level)
-      
+      sl    = sweepCandleLow  - buffer;        // Below the wick low that grabbed liquidity
+      tp    = sessions[idx].refHigh;            // TP at the reference candle HIGH (opposite level)
+
       // Validate: TP must be above entry
       if(tp <= entry)
       {
-         Log("[" + s.label + "] BUY skipped — TP (" + DoubleToString(tp,2) + 
-             ") is not above entry (" + DoubleToString(entry,2) + ")");
+         Log("[" + sessions[idx].label + "] BUY skipped — TP (" +
+             DoubleToString(tp,2) + ") is not above entry (" +
+             DoubleToString(entry,2) + ")");
          return;
       }
    }
    else
    {
       entry = bid;
-      sl    = sweepCandleHigh + buffer;   // Above the wick high that grabbed liquidity
-      tp    = s.refLow;                    // TP at the reference candle LOW (opposite level)
+      sl    = sweepCandleHigh + buffer;         // Above the wick high that grabbed liquidity
+      tp    = sessions[idx].refLow;             // TP at the reference candle LOW (opposite level)
 
       // Validate: TP must be below entry
       if(tp >= entry)
       {
-         Log("[" + s.label + "] SELL skipped — TP (" + DoubleToString(tp,2) + 
-             ") is not below entry (" + DoubleToString(entry,2) + ")");
+         Log("[" + sessions[idx].label + "] SELL skipped — TP (" +
+             DoubleToString(tp,2) + ") is not below entry (" +
+             DoubleToString(entry,2) + ")");
          return;
       }
    }
@@ -282,7 +283,8 @@ void ExecuteTrade(int idx, bool isBuy, double sweepCandleHigh, double sweepCandl
    double slDist = MathAbs(entry - sl) / _Point;
    if(slDist < 10)
    {
-      Log("[" + s.label + "] SL too close (" + DoubleToString(slDist,1) + " pts) — skipping.");
+      Log("[" + sessions[idx].label + "] SL too close (" +
+          DoubleToString(slDist,1) + " pts) — skipping.");
       return;
    }
 
@@ -290,26 +292,26 @@ void ExecuteTrade(int idx, bool isBuy, double sweepCandleHigh, double sweepCandl
    bool result = false;
    if(isBuy)
       result = trade.Buy(LotSize, _Symbol, entry, sl, tp,
-                         "LG-Buy-" + s.label);
+                         "LG-Buy-" + sessions[idx].label);
    else
       result = trade.Sell(LotSize, _Symbol, entry, sl, tp,
-                          "LG-Sell-" + s.label);
+                          "LG-Sell-" + sessions[idx].label);
 
    if(result)
    {
-      s.traded = true;
+      sessions[idx].traded = true;
       double rr = MathAbs(tp - entry) / MathAbs(entry - sl);
-      Log("[" + s.label + "] " + (isBuy ? "BUY" : "SELL") + " EXECUTED" +
+      Log("[" + sessions[idx].label + "] " + (isBuy ? "BUY" : "SELL") + " EXECUTED" +
           " | Entry: " + DoubleToString(entry,2) +
           " | SL: "    + DoubleToString(sl,2) +
           " | TP: "    + DoubleToString(tp,2) +
-          " | R:R 1:" + DoubleToString(rr,2) +
+          " | R:R 1:"  + DoubleToString(rr,2) +
           " | Lot: "   + DoubleToString(LotSize,2));
    }
    else
    {
-      Log("[" + s.label + "] Trade FAILED — Error: " + IntegerToString(GetLastError()) +
-          " | " + trade.ResultComment());
+      Log("[" + sessions[idx].label + "] Trade FAILED — Error: " +
+          IntegerToString(GetLastError()) + " | " + trade.ResultComment());
    }
 }
 
@@ -356,17 +358,16 @@ void UpdateComment()
    string sNames[3] = {"9AM", "3PM", "9PM"};
    for(int i = 0; i < 3; i++)
    {
-      SessionState& s = sessions[i];
       msg += "[" + sNames[i] + "] ";
 
-      if(!s.refCandleSet)
+      if(!sessions[i].refCandleSet)
          msg += "Waiting for session candle...\n";
-      else if(s.traded)
-         msg += "✔ Trade placed | H:" + DoubleToString(s.refHigh,2) +
-                " L:" + DoubleToString(s.refLow,2) + "\n";
+      else if(sessions[i].traded)
+         msg += "Trade placed | H:" + DoubleToString(sessions[i].refHigh,2) +
+                " L:" + DoubleToString(sessions[i].refLow,2) + "\n";
       else
-         msg += "Watching for sweep | H:" + DoubleToString(s.refHigh,2) +
-                " L:" + DoubleToString(s.refLow,2) + "\n";
+         msg += "Watching for sweep | H:" + DoubleToString(sessions[i].refHigh,2) +
+                " L:" + DoubleToString(sessions[i].refLow,2) + "\n";
    }
 
    msg += "\nLot: " + DoubleToString(LotSize,2) +
